@@ -42,6 +42,8 @@ use gpui_kit::base::{Accordion, AccordionHeader, AccordionItem, AccordionPanel, 
 
 让触发器可聚焦、可用键盘操作，并向辅助技术暴露展开状态。
 
+为每个触发器调用 `track_focus`，传入持久保存且设置了 `tab_stop(true)` 的 `FocusHandle`。Accordion 随后就能用 `Up`、`Down`、`Home` 和 `End` 在可用的触发器之间移动焦点，且不会展开或收起任何项。
+
 ## 注意事项
 
 在支持的位置使用稳定元素 ID，并在消费端设计系统中验证焦点、悬停、按下、选中、禁用、减少动态效果和高对比度状态。

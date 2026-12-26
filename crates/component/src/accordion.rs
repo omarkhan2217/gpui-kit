@@ -452,9 +452,10 @@ impl RenderOnce for AccordionItem {
 mod tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
-    use gpui::{Context, Render, TestAppContext, div, px};
+    use gpui::{AppContext as _, Context, Focusable as _, Render, TestAppContext, div, px};
 
     use super::*;
+    use crate::input::{Input, InputState};
 
     struct Harness;
 
@@ -712,6 +713,107 @@ mod tests {
             cx.debug_bounds("focus-ring").is_some(),
             "keyboard focus must be visible"
         );
+    }
+
+    /// Four sections, the second disabled. The third is open and holds an
+    /// input and a nested accordion.
+    struct ArrowKeysHarness {
+        input: gpui::Entity<InputState>,
+        toggled: Rc<RefCell<Vec<Vec<usize>>>>,
+    }
+
+    impl Render for ArrowKeysHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let toggled = self.toggled.clone();
+            Accordion::new("accordion-arrow-keys")
+                .w(px(240.))
+                .item(|item| item.title("First"))
+                .item(|item| item.title("Second").disabled(true))
+                .item(|item| {
+                    item.title("Third")
+                        .open(true)
+                        .child(Input::new(&self.input))
+                        .child(
+                            Accordion::new("nested")
+                                .item(|item| item.title("Nested first"))
+                                .item(|item| item.title("Nested second")),
+                        )
+                })
+                .item(|item| item.title("Fourth"))
+                .on_toggle_click(move |open_ixs, _, _| {
+                    toggled.borrow_mut().push(open_ixs.to_vec());
+                })
+        }
+    }
+
+    /// The arrow keys, Home and End move between the headers of one accordion,
+    /// skip a disabled one, and toggle nothing. Every enabled header keeps its
+    /// place in the Tab order.
+    #[gpui::test]
+    fn arrow_keys_move_between_headers(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let toggled = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view({
+            let toggled = toggled.clone();
+            move |window, cx| ArrowKeysHarness {
+                input: cx.new(|cx| InputState::new(window, cx)),
+                toggled,
+            }
+        });
+        cx.update(|window, cx| crate::test_redraw(window, cx));
+        let input = view.read_with(cx, |this, cx| this.input.focus_handle(cx));
+
+        // Tab stops at every enabled header, and at the open item's content.
+        let stops = (0..6)
+            .map(|_| {
+                cx.update(|window, cx| {
+                    window.focus_next(cx);
+                    crate::test_redraw(window, cx);
+                    window.focused(cx).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let [first, third, content, nested_first, nested_second, fourth] = &stops[..] else {
+            unreachable!()
+        };
+        assert_eq!(content, &input);
+
+        let press_from = |from: &gpui::FocusHandle, key, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(from, cx);
+                crate::test_redraw(window, cx);
+            });
+            press(cx, key);
+            cx.update(|window, cx| window.focused(cx).unwrap())
+        };
+        for (from, key, to) in [
+            (first, "down", third),
+            (third, "down", fourth),
+            (fourth, "down", first),
+            (first, "up", fourth),
+            (fourth, "up", third),
+            (third, "up", first),
+            (third, "home", first),
+            (third, "end", fourth),
+            (nested_first, "down", nested_second),
+            (nested_second, "down", nested_first),
+            (nested_second, "home", nested_first),
+            (content, "down", content),
+            (content, "up", content),
+            (content, "home", content),
+            (content, "end", content),
+        ] {
+            let from_ix = stops.iter().position(|stop| stop == from);
+            assert_eq!(&press_from(from, key, cx), to, "{key} from {from_ix:?}");
+        }
+        assert!(toggled.borrow().is_empty(), "moving focus toggles nothing");
+
+        // Tab leaves from the header the arrows reached to the next one.
+        assert_eq!(&press_from(third, "up", cx), first);
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(third));
+        });
     }
 
     struct ReducedMotionHarness {

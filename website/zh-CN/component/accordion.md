@@ -84,6 +84,18 @@ Accordion::new("my-accordion")
     .item(|item| item.title("Disabled Section").child("Content"))
 ```
 
+## 键盘操作
+
+每个可用的标题都是一个 Tab 焦点位置。焦点在标题上时：
+
+| 按键 | 作用 |
+| --- | --- |
+| `Up` / `Down` | 焦点移到上一个 / 下一个可用标题，到两端后循环。 |
+| `Home` / `End` | 焦点移到第一个 / 最后一个可用标题。 |
+| `Enter` / `Space` | 展开或收起该项，效果与点击标题相同。 |
+
+移动焦点不会展开或收起任何项。在已展开的内容里按键时，按键只作用于该内容；嵌套的 Accordion 只在自己的标题之间移动焦点。
+
 ## API 参考
 
 - [Accordion]

@@ -48,6 +48,8 @@ The command above supplies application initialization, window creation, and shar
 
 Name every trigger, expose expanded state, and remove collapsed panel content from the focus order.
 
+Call `track_focus` on each trigger with a persistent `FocusHandle` that has `tab_stop(true)`. The accordion then moves focus between its enabled triggers with `Up`, `Down`, `Home` and `End`, without opening or closing an item.
+
 ## Notes
 
 Use stable element IDs where accepted. Verify focus, hover, active, selected, disabled, reduced-motion, and high-contrast appearances in the consuming design system.

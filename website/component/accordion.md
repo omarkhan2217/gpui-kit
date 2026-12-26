@@ -84,6 +84,20 @@ Accordion::new("my-accordion")
     .item(|item| item.title("Disabled Section").child("Content"))
 ```
 
+## Keyboard
+
+Every enabled header is a tab stop. With the focus on a header:
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` | Move focus to the previous / next enabled header, wrapping at either end. |
+| `Home` / `End` | Move focus to the first / last enabled header. |
+| `Enter` / `Space` | Open or close the item, the same as clicking its header. |
+
+Moving focus does not open or close an item. Keys pressed inside an open item's
+content stay with that content, and a nested accordion moves between its own
+headers only.
+
 ## API Reference
 
 - [Accordion]
