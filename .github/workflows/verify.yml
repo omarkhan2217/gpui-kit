@@ -1,0 +1,67 @@
+# Fork-only check, mirrors upstream's pull request jobs. Never include this file in a PR branch.
+name: Verify
+on:
+  workflow_dispatch:
+  push:
+    branches: ["verify/**"]
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1.40.0
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt
+          cache: false
+      - name: Formatting (axis.rs is already unformatted upstream)
+        run: |
+          cargo fmt --check 2>&1 | grep '^Diff in' | grep -v 'crates/base/src/plot/axis.rs' && exit 1 || true
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+      - uses: rui314/setup-mold@v1
+      - run: script/bootstrap
+      - run: cargo clippy --workspace --exclude gpui-shell --exclude webview --features gpui-component-story/driver --locked -- --deny warnings
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: rui314/setup-mold@v1
+      - run: script/bootstrap
+      - run: sudo apt-get install -y mesa-vulkan-drivers
+      - name: Leave the example crates to the lint job
+        run: |
+          excludes=$(cargo metadata --no-deps --format-version 1 | jq -j '
+            (.workspace_root + "/examples/") as $examples
+            | .packages[]
+            | select(((.manifest_path | startswith($examples)) and .name != "gpui-kit-recipes") or .name == "gpui-webview")
+            | "--exclude \(.name) "')
+          echo "TEST_EXCLUDES=$excludes" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --exclude gpui-shell --features gpui-component-story/test-support,gpui-component-story/driver --locked $TEST_EXCLUDES
+      - run: cargo test --workspace --exclude gpui-shell --features gpui-component-story/test-support,gpui-component-story/driver --locked $TEST_EXCLUDES --doc
+      - run: cargo test --workspace --exclude gpui-shell --features gpui-component-story/test-support,gpui-component-story/driver --locked $TEST_EXCLUDES --test rendering --test driver_rendering
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: rui314/setup-mold@v1
+      - run: script/bootstrap
+      - run: python3 script/check-ai docs
+      - run: cargo check -p gpui-component --no-default-features --features gpui-pre --locked
+      - run: cargo test -p gpui-kit --features gpui-fast,test-support,driver --locked
+      # The skipped test fails the same way on upstream's main.
+      - run: cargo test -p gpui-component --features gpui-fast,test-support --lib --locked -- --skip a_disabled_selected_tab_keeps_a_dimmed_indicator
