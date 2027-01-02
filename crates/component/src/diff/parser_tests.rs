@@ -1,6 +1,14 @@
 use super::{DiffFile, DiffParseOptions, DiffSide};
 
 #[test]
+fn ignores_a_bom_only_at_the_start_of_the_patch() {
+    let patch = "\u{feff}--- a/a\r\n+++ b/a\r\n@@ -1 +1 @@\r\n-old\r\n+\u{feff}new\r\n";
+    let files = DiffFile::parse(patch).unwrap();
+    assert_eq!(files[0].source(DiffSide::Original), "old\n");
+    assert_eq!(files[0].source(DiffSide::Modified), "\u{feff}new\n");
+}
+
+#[test]
 fn sparse_hunks_preserve_source_numbers_and_available_copy() {
     let patch = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,2 +20,2 @@ fn first\n keep\n-old\n+new\n@@ -100 +110 @@\n-last\n+next\n";
     let files = DiffFile::parse(patch).unwrap();
@@ -177,6 +185,23 @@ fn whitespace_stripped_context_lines_are_empty_context() {
 }
 
 #[test]
+fn hunk_range_numbers_are_unsigned_decimal_digits() {
+    for ranges in ["-+1 +1", "-1 ++1", "-1,+1 +1", "-1 +1,+1"] {
+        let patch = format!("--- a/a\n+++ b/a\n@@ {ranges} @@\n same\n");
+        for options in [
+            DiffParseOptions::new(),
+            DiffParseOptions::new().truncated_hunks(true),
+        ] {
+            let error = DiffFile::parse_with(&patch, options)
+                .err()
+                .expect("signed range");
+            assert_eq!(error.line(), 3);
+            assert_eq!(error.message().as_str(), "invalid hunk header");
+        }
+    }
+}
+
+#[test]
 fn malformed_hunks_fail_without_partial_documents() {
     for patch in [
         "--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n-old\n+new\n",
@@ -312,6 +337,28 @@ fn truncated_unified_hunks_stop_before_the_next_file_headers() {
     assert!(!files[0].is_truncated());
     assert_eq!(files[0].source(DiffSide::Original), "-- source\ntail\n");
     assert_eq!(files[0].source(DiffSide::Modified), "++ source\ntail\n");
+}
+
+#[test]
+fn zero_count_hunk_sides_keep_their_place() {
+    for options in [
+        DiffParseOptions::new(),
+        DiffParseOptions::new().truncated_hunks(true),
+    ] {
+        for hunks in [
+            "@@ -5,2 +5,2 @@\n a\n b\n@@ -5,0 +7 @@\n+late\n",
+            "@@ -5,2 +5,2 @@\n a\n b\n@@ -7 +5,0 @@\n-late\n",
+            "@@ -5,0 +6 @@\n+new\n@@ -4 +7 @@\n old\n",
+        ] {
+            let patch = format!("--- a/a\n+++ b/a\n{hunks}");
+            let error = DiffFile::parse_with(&patch, options)
+                .err()
+                .expect("unordered hunks");
+            assert_eq!(error.message().as_str(), "overlapping or unordered hunks");
+        }
+        let adjacent = "--- a/a\n+++ b/a\n@@ -5 +5 @@\n a\n@@ -5,0 +6 @@\n+new\n@@ -6 +7 @@\n b\n";
+        assert!(DiffFile::parse_with(adjacent, options).is_ok());
+    }
 }
 
 #[test]

@@ -15,7 +15,7 @@ use crate::text::node::{
     Paragraph, Span, Table, TableRow, TextMark, VerticalAlign,
 };
 
-const BLOCK_ELEMENTS: [&str; 36] = [
+const BLOCK_ELEMENTS: [&str; 37] = [
     "html",
     "body",
     "head",
@@ -23,6 +23,7 @@ const BLOCK_ELEMENTS: [&str; 36] = [
     "article",
     "aside",
     "blockquote",
+    "center",
     "details",
     "summary",
     "dialog",
@@ -247,18 +248,16 @@ fn style_attrs(css_text: &str) -> HashMap<String, String> {
 /// When is percentage, it will be converted to relative length.
 /// Else, it will be converted to pixels.
 fn value_to_length(value: &str) -> Option<DefiniteLength> {
-    if value.ends_with("%") {
+    let parse = |value: &str| {
         value
-            .trim_end_matches("%")
             .parse::<f32>()
             .ok()
-            .map(|v| relative(v / 100.))
+            .filter(|v| v.is_finite() && *v >= 0.)
+    };
+    if let Some(percent) = value.strip_suffix('%') {
+        parse(percent).map(|v| relative(v / 100.))
     } else {
-        value
-            .trim_end_matches("px")
-            .parse()
-            .ok()
-            .map(|v| px(v).into())
+        parse(value.strip_suffix("px").unwrap_or(value)).map(|v| px(v).into())
     }
 }
 
@@ -533,7 +532,7 @@ fn parse_paragraph(paragraph: &mut HtmlParagraph, node: &Rc<Node>) {
             }
             // A block where only inline content fits, as in a table cell, keeps
             // its text on lines of its own.
-            _ if matches!(name.local.as_ref(), "li" | "pre" | "center" | "tr")
+            _ if matches!(name.local.as_ref(), "li" | "pre" | "tr")
                 || BLOCK_ELEMENTS.contains(&name.local.as_ref()) =>
             {
                 paragraph.end_line();
@@ -831,7 +830,9 @@ fn parse_node(
                     }
                     consume_paragraph(&mut inner, paragraph);
 
-                    let align = block_align(attrs);
+                    let align = block_align(attrs).or_else(|| {
+                        (name.local == local_name!("center")).then_some(TextAlign::Center)
+                    });
                     let indent = name.local == local_name!("dd");
                     if !inner.is_empty() && (align.is_some() || indent) {
                         children.push(BlockNode::Root {
@@ -994,6 +995,33 @@ mod tests {
     };
 
     use super::trim_text;
+
+    #[test]
+    fn image_alt_and_title_keep_their_whitespace() {
+        let html = r#"<img src="a.png" alt="  A  &amp; B  " title="line one&#10;&#10;line two">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected an image paragraph");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.alt.as_deref(), Some("  A  & B  "));
+        assert_eq!(image.title.as_deref(), Some("line one\n\nline two"));
+    }
+
+    #[test]
+    fn image_with_blank_lines_survives_markdown_copy() {
+        let html =
+            r#"<img src="a.png" alt="one&#10; &#9;&#10;two" title="line one&#10;&#10;line two">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let markdown = document.to_markdown();
+        let copied = super::super::markdown::parse(&markdown, &mut NodeContext::default()).unwrap();
+        let [BlockNode::Paragraph(paragraph)] = copied.blocks.as_slice() else {
+            panic!("expected a single image paragraph for {markdown:?}");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.alt.as_deref(), Some("one\ntwo"));
+        assert_eq!(image.title.as_deref(), Some("line one\nline two"));
+    }
 
     #[test]
     fn test_cleanup_html() {
@@ -1387,6 +1415,36 @@ mod tests {
             .collect()
     }
 
+    /// `<center>` is a centered `<div>`, so the blocks in it stay blocks.
+    #[test]
+    fn test_blocks_in_a_center_element() {
+        let center = Some(TextAlign::Center);
+        assert_eq!(
+            aligned_texts("<center><h1>Title</h1><p>Sub</p></center><p>Body</p>"),
+            vec![
+                ("Title".to_string(), center),
+                ("Sub".to_string(), center),
+                ("Body".to_string(), None),
+            ]
+        );
+        assert_eq!(
+            aligned_texts("Before<center>Text</center>"),
+            vec![("Before".to_string(), None), ("Text".to_string(), center)]
+        );
+
+        let document = super::parse(
+            "<center><h1>Title</h1>\
+             <table><tr><td>Name</td><td>Age</td></tr></table>\
+             <ul><li>One</li><li>Two</li></ul></center>",
+            &mut NodeContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            document.to_markdown(),
+            "# Title\n\n| Name | Age |\n| :-- | :-- |\n\n- One\n- Two"
+        );
+    }
+
     #[test]
     fn test_block_align_attribute() {
         let center = Some(TextAlign::Center);
@@ -1687,6 +1745,22 @@ mod tests {
         assert_eq!(super::value_to_length("100%"), Some(relative(1.)));
         assert_eq!(super::value_to_length("56%"), Some(relative(0.56)));
         assert_eq!(super::value_to_length("240"), Some(px(240.).into()));
+    }
+
+    #[test]
+    fn invalid_image_dimensions_fall_back_to_style() {
+        let html =
+            r#"<img src="a.png" width="NaN" height="50%%" style="width: 80%; height: 24px">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected an image paragraph");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.width, Some(relative(0.8)));
+        assert_eq!(image.height, Some(px(24.).into()));
+        for value in ["-1", "-5%", "1e50px", "12pxpx"] {
+            assert_eq!(super::value_to_length(value), None, "{value}");
+        }
     }
 
     #[test]

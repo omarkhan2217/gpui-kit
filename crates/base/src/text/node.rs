@@ -666,10 +666,14 @@ impl BlockNode {
         let mut text = String::new();
         match self {
             BlockNode::Root { children, .. } => {
-                let block_text = Self::children_text(children, kind);
+                let block_text = Self::container_text(children, kind);
                 if !block_text.is_empty() {
                     text.push_str(&block_text);
                     text.push('\n');
+                    // The element is apart from what follows it as well.
+                    if matches!(kind, BlockTextKind::SelectedSource) {
+                        text.push('\n');
+                    }
                 }
             }
             BlockNode::Paragraph(paragraph) => {
@@ -720,7 +724,7 @@ impl BlockNode {
                 text.push_str(&Self::children_text(children, kind));
             }
             BlockNode::Blockquote { children, .. } => {
-                let block_text = Self::quoted_children_text(children, kind);
+                let block_text = Self::container_text(children, kind);
 
                 if !block_text.is_empty() {
                     if matches!(kind, BlockTextKind::SelectedSource) {
@@ -732,7 +736,7 @@ impl BlockNode {
                 }
             }
             BlockNode::Surface { name, children, .. } => {
-                let block_text = Self::quoted_children_text(children, kind);
+                let block_text = Self::container_text(children, kind);
                 if matches!(kind, BlockTextKind::SelectedSource) {
                     // Quoted under its marker, as a blockquote's selection is
                     // quoted, so that it round-trips as the same surface.
@@ -822,9 +826,10 @@ impl BlockNode {
         text
     }
 
-    /// The text of the blocks inside a quote. Selected source keeps the blank
-    /// line between blocks, without which Markdown joins two paragraphs.
-    fn quoted_children_text(children: &[BlockNode], kind: BlockTextKind) -> String {
+    /// The text of the blocks inside a quote or an HTML element. Selected source
+    /// keeps the blank line between blocks, without which Markdown joins two
+    /// paragraphs.
+    fn container_text(children: &[BlockNode], kind: BlockTextKind) -> String {
         if !matches!(kind, BlockTextKind::SelectedSource) {
             return Self::children_text(children, kind);
         }
@@ -1311,10 +1316,15 @@ fn longest_backtick_run(code: &str) -> usize {
 }
 
 /// `code` between backticks: more of them than any run inside it, which would
-/// end the span early, and padded when it starts or ends with one.
+/// end the span early, and padded when it starts or ends with one. Code between
+/// spaces or line breaks, which a parser reads as spaces, is padded as well: it
+/// takes one space off both ends, unless there is nothing else.
 fn code_span(code: &str) -> String {
     let delimiter = "`".repeat(longest_backtick_run(code) + 1);
-    let padding = if code.starts_with('`') || code.ends_with('`') {
+    let spaces = [' ', '\n'];
+    let between_spaces =
+        code.starts_with(spaces) && code.ends_with(spaces) && !code.trim_matches(spaces).is_empty();
+    let padding = if code.starts_with('`') || code.ends_with('`') || between_spaces {
         " "
     } else {
         ""
@@ -1327,6 +1337,19 @@ fn code_span(code: &str) -> String {
 fn fenced_code(lang: &str, code: &str) -> String {
     let fence = "`".repeat((longest_backtick_run(code) + 1).max(3));
     format!("{fence}{lang}\n{code}\n{fence}")
+}
+
+/// A blank line ends the Markdown paragraph even inside a title or image
+/// label. Keep single line breaks and leave the original attributes intact.
+fn fold_blank_lines(text: &str) -> Cow<'_, str> {
+    // Most labels and titles are a single line and need no regex.
+    if !text.contains(['\r', '\n']) {
+        return Cow::Borrowed(text);
+    }
+    static BLANK_LINES: OnceLock<regex::Regex> = OnceLock::new();
+    BLANK_LINES
+        .get_or_init(|| regex::Regex::new(r"[\r\n](?:[ \t]*[\r\n])+").unwrap())
+        .replace_all(text, "\n")
 }
 
 /// What a link or an image has between its parentheses. A space or an unpaired
@@ -1365,7 +1388,9 @@ fn link_target(url: &str, title: Option<&SharedString>) -> String {
         target.push_str(url);
     }
     if let Some(title) = title {
-        let title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let title = fold_blank_lines(title)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         target.push_str(&format!(" \"{title}\""));
     }
     target
@@ -1668,7 +1693,7 @@ fn emit_run(
 /// The Markdown source for an inline image, e.g. `![alt](url "title")`, inside
 /// its link when it has one.
 fn image_markdown(image: &ImageNode) -> String {
-    let alt = image.alt.clone().unwrap_or_default();
+    let alt = fold_blank_lines(image.alt.as_deref().unwrap_or_default());
     let markdown = format!(
         "![{}]({})",
         alt,
@@ -1793,6 +1818,7 @@ fn list_selected_source(
         let BlockNode::ListItem {
             children: item_children,
             checked,
+            spread,
             ..
         } = child
         else {
@@ -1814,6 +1840,7 @@ fn list_selected_source(
         // Split the item into its own content and what starts with its first
         // nested list, so the nested lists can be indented under the content.
         let mut content = String::new();
+        let mut joins_text = false;
         let mut nested = String::new();
         let mut below_text = false;
         for sub in item_children {
@@ -1833,7 +1860,26 @@ fn list_selected_source(
                 below_text = false;
                 nested.push_str(&list);
             } else if nested.is_empty() {
-                content.push_str(&sub.text_by_kind(BlockTextKind::SelectedSource));
+                let source = sub.text_by_kind(BlockTextKind::SelectedSource);
+                if source.is_empty() {
+                    continue;
+                }
+                // Without the blank line Markdown joins text to a paragraph, a
+                // quote or a table above it. HTML items are never `spread`,
+                // whatever they hold.
+                let is_text = matches!(sub, BlockNode::Paragraph(_) | BlockNode::Root { .. });
+                if !content.is_empty() && (*spread || (joins_text && is_text)) {
+                    content.truncate(content.trim_end_matches('\n').len());
+                    content.push_str("\n\n");
+                }
+                joins_text = is_text
+                    || matches!(
+                        sub,
+                        BlockNode::Blockquote { .. }
+                            | BlockNode::Surface { .. }
+                            | BlockNode::Table(_)
+                    );
+                content.push_str(&source);
             } else {
                 // Text below a nested list stays below it, after a blank line:
                 // without one it would continue the last nested item.
@@ -1842,8 +1888,10 @@ fn list_selected_source(
                     if ix == 0 {
                         nested.push('\n');
                     }
-                    nested.push_str(&child_indent);
-                    nested.push_str(line);
+                    if !line.is_empty() {
+                        nested.push_str(&child_indent);
+                        nested.push_str(line);
+                    }
                     nested.push('\n');
                     below_text = true;
                 }
@@ -1874,8 +1922,10 @@ fn list_selected_source(
                 out.push('\n');
             }
             for line in lines {
-                out.push_str(&child_indent);
-                out.push_str(line);
+                if !line.is_empty() {
+                    out.push_str(&child_indent);
+                    out.push_str(line);
+                }
                 out.push('\n');
             }
         }
@@ -6780,6 +6830,37 @@ mod tests {
     }
 
     #[test]
+    fn reconstruct_markdown_keeps_the_spaces_around_code() {
+        // What the copy pastes as.
+        let pasted = |markdown: &str| {
+            let document =
+                crate::text::format::markdown::parse(markdown, &mut NodeContext::default())
+                    .unwrap();
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!("expected a paragraph, got {:?}", document.blocks);
+            };
+            paragraph.text()
+        };
+        for (code, markdown) in [
+            ("  commit ", "`   commit  `"),
+            (" commit ", "`  commit  `"),
+            (" commit", "` commit`"),
+            ("commit ", "`commit `"),
+            (" ", "` `"),
+            // A line break, as `<br>` in HTML code, is read as a space.
+            ("\ncommit\n", "` \ncommit\n `"),
+            (" a\n", "`  a\n `"),
+        ] {
+            let marks = vec![(0..code.len(), TextMark::default().code())];
+            let copied = reconstruct_markdown(code, &marks, 0..code.len());
+            assert_eq!(copied, markdown);
+            assert_eq!(pasted(&copied), code);
+        }
+        // Nothing is taken off where there are only spaces and line breaks.
+        assert_eq!(code_span(" \n "), "` \n `");
+    }
+
+    #[test]
     fn reconstruct_markdown_nested_bold_italic() {
         // A single run marked both bold and italic (as produced by `**_x_**`).
         let mark = TextMark::default().bold().italic();
@@ -7140,7 +7221,7 @@ mod tests {
         };
         assert_eq!(
             loose_list.selected_text(SelectionFormat::Source),
-            "3. loose\n   continuation\n4. four\n"
+            "3. loose\n\n   continuation\n4. four\n"
         );
     }
 
@@ -7186,6 +7267,82 @@ mod tests {
             list.selected_text(SelectionFormat::Source),
             "- one\n  - nested\n- two\n"
         );
+    }
+
+    /// `document` with all its text selected, copied as Markdown.
+    fn copied(document: Result<crate::text::document::ParsedDocument, SharedString>) -> String {
+        fn select(block: &BlockNode) {
+            let select_all = |text: &Paragraph| set_paragraph_selection(text, 0..text.text().len());
+            match block {
+                BlockNode::Paragraph(paragraph) => select_all(paragraph),
+                BlockNode::Heading { children, .. } => select_all(children),
+                BlockNode::CodeBlock(code) => {
+                    let len = code.code().len();
+                    code.state.lock().unwrap().selection = Some((0..len).into());
+                }
+                BlockNode::Table(table) => table
+                    .children
+                    .iter()
+                    .flat_map(|row| &row.children)
+                    .for_each(|cell| select_all(&cell.children)),
+                BlockNode::Root { children, .. }
+                | BlockNode::Blockquote { children, .. }
+                | BlockNode::List { children, .. }
+                | BlockNode::ListItem { children, .. } => children.iter().for_each(select),
+                _ => panic!("unexpected block {block:?}"),
+            }
+        }
+        let document = document.unwrap();
+        document.blocks.iter().for_each(select);
+        document.blocks[0].selected_text(SelectionFormat::Source)
+    }
+
+    #[test]
+    fn list_selected_source_keeps_the_paragraphs_of_an_item_apart() {
+        use crate::text::format::markdown::parse;
+
+        for source in [
+            "1. Open the file.\n\n   It may take a moment.\n2. Save it.\n",
+            "- Run:\n\n  ```sh\n  make\n  ```\n\n  Then wait.\n",
+            // A tight item stays tight.
+            "- Run:\n  ```sh\n  make\n  ```\n  Then wait.\n",
+            "- # Title\n  Text\n  > Quote\n",
+        ] {
+            assert_eq!(copied(parse(source, &mut NodeContext::default())), source);
+        }
+        // Blank lines below a nested list hold no indentation either.
+        assert_eq!(
+            copied(parse(
+                "- a\n\n  - c\n\n  e\n\n  ```\n  x\n\n  y\n  ```\n",
+                &mut NodeContext::default()
+            )),
+            "- a\n  - c\n\n  e\n\n  ```\n  x\n\n  y\n  ```\n"
+        );
+    }
+
+    #[test]
+    fn list_selected_source_keeps_html_text_apart_from_the_block_above_it() {
+        for (item, markdown) in [
+            ("a<p>b</p>", "- a\n\n  b\n"),
+            ("a<blockquote>q</blockquote>b", "- a\n  > q\n\n  b\n"),
+            (
+                "<table><tr><td>x</td><td>y</td></tr></table>b",
+                "- | x | y |\n  | :-- | :-- |\n\n  b\n",
+            ),
+            // These end by themselves.
+            ("<h2>t</h2>b", "- ## t\n  b\n"),
+            ("<pre>x</pre>b", "- ```\n  x\n  ```\n  b\n"),
+        ] {
+            let html = format!("<ul><li>{item}</li></ul>");
+            assert_eq!(
+                copied(crate::text::format::html::parse(
+                    &html,
+                    &mut NodeContext::default()
+                )),
+                markdown,
+                "{html}"
+            );
+        }
     }
 
     #[test]
@@ -7281,6 +7438,35 @@ mod tests {
             quote.selected_text(SelectionFormat::Source),
             "> first paragraph\n>\n> second paragraph\n"
         );
+    }
+
+    #[test]
+    fn html_selected_source_keeps_text_apart_from_the_block_after_it() {
+        fn select(block: &BlockNode) {
+            match block {
+                BlockNode::Root { children, .. } => children.iter().for_each(select),
+                BlockNode::Paragraph(paragraph) => {
+                    set_paragraph_selection(paragraph, 0..paragraph.text().len());
+                }
+                _ => panic!("unexpected block {block:?}"),
+            }
+        }
+        for (html, markdown) in [
+            (
+                "<div>To:<div>Ann</div></div><div>From:<div>Bob</div></div>",
+                "To:\n\nAnn\n\nFrom:\n\nBob",
+            ),
+            ("<p>one</p><p>two</p>three", "one\n\ntwo\n\nthree"),
+        ] {
+            let document =
+                crate::text::format::html::parse(html, &mut NodeContext::default()).unwrap();
+            document.blocks.iter().for_each(select);
+            assert_eq!(
+                document.selected_text(SelectionFormat::Source, None),
+                markdown,
+                "{html}"
+            );
+        }
     }
 
     #[test]

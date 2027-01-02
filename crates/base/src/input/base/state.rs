@@ -2405,9 +2405,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_intent(intent);
 
         let was_silent = self.silent_replace_text;
+        let revision = self.document_revision;
         self.silent_replace_text = silent;
         self.replace_text_in_range(None, "", window, cx);
         self.silent_replace_text = was_silent;
+        if self.document_revision == revision {
+            // Validation refused the edit, so the text that was to go is still
+            // there. Left selected, the next key would replace it.
+            self.selections.replace_all(cursors.clone());
+        }
         self.undo_manager
             .record_selections(cursors, self.selections.iter().copied().collect());
         self.undo_manager.commit_transaction();
@@ -3710,6 +3716,29 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.scroll_to_with_padding(offset, direction, padding, cx);
     }
 
+    /// Opens the folds that hide the line of `offset`. Returns whether any did.
+    pub(crate) fn unfold_offset(&mut self, offset: usize, cx: &mut Context<Self>) -> bool {
+        let line = self.text.offset_to_point(offset).row;
+        // A fold hides start_line + 1 ..= end_line - 1, so a line is hidden
+        // exactly when some folded range strictly contains it.
+        let covering: Vec<usize> = self
+            .display_map
+            .folded_ranges()
+            .iter()
+            .filter(|fold| line > fold.start_line && line < fold.end_line)
+            .map(|fold| fold.start_line)
+            .collect();
+        if covering.is_empty() {
+            return false;
+        }
+
+        for start_line in covering {
+            self.display_map.set_folded(start_line, false);
+        }
+        cx.notify();
+        true
+    }
+
     /// Reveal an offset with independently chosen direction restriction and padding.
     /// Search uses surrounding lines without restricting movement to match order.
     pub(crate) fn scroll_to_with_padding(
@@ -3816,9 +3845,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Clamp the deferred target into the same safe range that
         // `update_scroll_offset` enforces on persist, so paint never shows an
         // over-scrolled frame before the post-paint clamp pulls it back.
+        // A fold that just opened has more rows than the last layout knows.
+        let rows_height_f64 = self.display_map.display_row_count() as f64 * line_height_f64;
         target_y_f64 = super::element::clamp_vertical_scroll_offset_f64(
             target_y_f64,
-            self.content_height_f64(),
+            self.content_height_f64().max(rows_height_f64),
             f64::from(f32::from(self.input_bounds.size.height)),
         );
         scroll_offset.x = scroll_offset.x.min(px(0.));
@@ -4127,12 +4158,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 .any(|change| change.token_delta.is_some());
 
         if !self.is_multi_line() {
+            // The recorded texts are already masked and valid at the end of the step,
+            // but not between its changes: a composition marks text before its commit
+            // masks it. So they are put back as they are, as one change.
             let emit_events = self.emit_events;
-            if token_aware {
-                self.emit_events = false;
-                self.last_input_edits.clear();
-            }
-            self.replaying_history = token_aware;
+            self.emit_events = false;
+            self.last_input_edits.clear();
+            self.replaying_history = true;
             self.undo_manager.set_ignoring(true);
             for change in &replay.changes {
                 let (range, text) = if undo {
@@ -4147,20 +4179,16 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.restore_selections(replay.selections);
             self.mode
                 .restore_auto_closed_pairs(replay.auto_closed_pairs.unwrap_or_default());
-            if token_aware {
-                // Token replay bypasses IME normalization; a stale marked range
-                // would otherwise describe text that no longer exists.
-                self.ime_marked_range = None;
-            }
+            // The replay bypasses IME normalization; a stale marked range
+            // would otherwise describe text that no longer exists.
+            self.ime_marked_range = None;
             self.undo_manager.set_ignoring(false);
             self.replaying_history = false;
             self.emit_events = emit_events;
-            if token_aware {
-                if emit_events {
-                    self.emit_change(cx);
-                } else {
-                    self.last_input_edits.clear();
-                }
+            if emit_events {
+                self.emit_change(cx);
+            } else {
+                self.last_input_edits.clear();
             }
             cx.notify();
             return;
@@ -4902,7 +4930,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.cursor_line_end_affinity = line_end_affinity;
         let offset = self.cursor_boundary(offset, Bias::Left);
         let offset = self.snap_to_selected_unit(offset);
-        let unit_range = self.selected_unit.map(|selected| selected.range);
+        let unit_range = self.selected_unit_range();
         Self::extend_selection(self.active_selection_mut(), offset, unit_range);
         let range = self.normalize_token_range(self.selected_range());
         self.set_selection(range.start, range.end);
@@ -5272,13 +5300,10 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Set the mask pattern for formatting the input text.
     ///
-    /// The pattern can contain:
-    /// - 9: Any digit or dot
-    /// - A: Any letter
-    /// - *: Any character
-    /// - Other characters will be treated as literal mask characters
-    ///
-    /// Example: "(999)999-999" for phone numbers
+    /// In a string pattern, `9` accepts an ASCII digit, `A` an ASCII letter,
+    /// `#` either one, and `*` any character. Other characters are literal
+    /// separators. For example, `AAA-###-999` formats `ABC4D5678` as
+    /// `ABC-4D5-678`. See [`MaskPattern::new`] for more examples.
     pub fn mask_pattern(mut self, pattern: impl Into<MaskPattern>) -> Self {
         self.mask_pattern = pattern.into();
         self.mask_pattern_set = true;
@@ -10523,6 +10548,54 @@ mod tests {
         });
     }
 
+    /// Digits typed through an input method are marked before they are committed,
+    /// and only the commit groups the number.
+    #[gpui::test]
+    fn test_number_input_undo_of_a_composition_with_mask(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| {
+            state.mask_pattern(MaskPattern::Number {
+                separator: Some(','),
+                fraction: None,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        let changes = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            let changes = changes.clone();
+            cx.subscribe(&input, move |input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    changes
+                        .borrow_mut()
+                        .push(input.read(cx).value().to_string());
+                }
+            })
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("123", window, cx);
+                state.replace_and_mark_text_in_range(None, "4", Some(1..1), window, cx);
+                state.replace_text_in_range(None, "4", window, cx);
+                assert_eq!(state.value(), "1,234");
+            });
+        });
+        changes.borrow_mut().clear();
+        for (undo, value) in [(true, "123"), (false, "1,234"), (true, "123")] {
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    if undo {
+                        state.undo(&Undo, window, cx);
+                    } else {
+                        state.redo(&Redo, window, cx);
+                    }
+                    assert_eq!(state.value(), value);
+                });
+            });
+            assert_eq!(changes.take(), [value], "one change for the whole step");
+        }
+    }
+
     #[gpui::test]
     fn test_undo_manager_coalesces_adjacent_typing_transactions(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| state);
@@ -11328,6 +11401,33 @@ mod tests {
         });
     }
 
+    /// The application can replace the text while the button of a double or
+    /// triple click is still down. The drag goes on in the new text, where the
+    /// clicked word is not at its old place any more.
+    #[gpui::test]
+    fn test_dragging_after_double_click_goes_on_when_the_text_is_replaced(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                for (text, selected) in [("x", "x"), ("a longer text than before", "a")] {
+                    state.set_value("foo bar", window, cx);
+                    state.select_word(5, window, cx);
+                    assert_eq!(state.selected_range(), 4..7);
+
+                    state.set_value(text, window, cx);
+                    state.select_to(1, cx);
+                    state.copy(&Copy, window, cx);
+                    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                    assert_eq!(copied.as_deref(), Some(selected));
+                    assert_eq!(state.selected_range(), 0..1);
+                }
+            });
+        });
+    }
+
     #[gpui::test]
     fn test_dragging_after_triple_click_extends_by_lines(cx: &mut TestAppContext) {
         let input_view = InputView::build_textarea(cx, |state| state);
@@ -11768,6 +11868,41 @@ mod tests {
                 assert_eq!(state.value(), "123");
                 state.replace_text_in_range(None, "a", window, cx);
                 assert_eq!(state.value(), "123");
+            });
+        });
+    }
+
+    /// A delete that validation refuses leaves the caret alone, so that the next
+    /// key types there instead of replacing the text that could not be deleted.
+    #[gpui::test]
+    fn test_a_refused_delete_keeps_the_caret(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| {
+            state
+                .pattern(regex::Regex::new(r"^-?\d+$").unwrap())
+                .default_value("-5")
+        });
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // "-" alone is not a number.
+                state.set_selected_range(2..2, cx);
+                state.backspace(&Backspace, window, cx);
+                assert_eq!(state.value(), "-5");
+                assert_eq!(state.selected_range(), 2..2);
+                state.set_selected_range(1..1, cx);
+                state.delete(&Delete, window, cx);
+                assert_eq!(state.value(), "-5");
+                assert_eq!(state.selected_range(), 1..1);
+
+                state.set_selected_range(2..2, cx);
+                state.backspace(&Backspace, window, cx);
+                state.replace_text_in_range(None, "3", window, cx);
+                assert_eq!(state.value(), "-53");
+                state.backspace(&Backspace, window, cx);
+                assert_eq!(state.value(), "-5");
+                assert_eq!(state.selected_range(), 2..2);
             });
         });
     }
@@ -14230,6 +14365,108 @@ mod tests {
         });
     }
 
+    /// Going to text a fold hides, by the search or to a definition, opens the
+    /// fold, as it would otherwise select something the user can't see.
+    #[gpui::test]
+    fn test_search_and_go_to_definition_open_the_fold_around_the_target(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        let fold_all = |state: &mut EditorState, window: &mut Window, cx: &mut Context<_>| {
+            state.set_value("{\nword\n}\n{\nword\n}\n{\nother\n}", window, cx);
+            let folds = [0, 3, 6].map(|line| FoldRange::new(line, line + 2));
+            state.apply_highlighter_fold_candidates(folds.to_vec(), cx);
+            for fold in folds {
+                state.display_map.set_folded(fold.start_line, true);
+            }
+        };
+        let folded =
+            |state: &EditorState| [0, 3, 6].map(|line| state.display_map.is_folded_at(line));
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                fold_all(state, window, cx);
+                state.open_search(false, cx);
+                state.set_search_query("word", true, cx);
+                state.next_search_match(cx);
+                assert_eq!(folded(state), [true, false, true]);
+                state.previous_search_match(cx);
+                assert_eq!(folded(state), [false, false, true]);
+
+                fold_all(state, window, cx);
+                state.next_search_match(cx);
+                assert!(state.replace_current_search_match("x", window, cx));
+                assert_eq!(folded(state), [false, false, true]);
+
+                fold_all(state, window, cx);
+                let name = lsp_types::Range::new(
+                    lsp_types::Position::new(7, 0),
+                    lsp_types::Position::new(7, 5),
+                );
+                let location = lsp_types::LocationLink {
+                    origin_selection_range: None,
+                    target_uri: "file:///tmp/this.rs".parse().unwrap(),
+                    target_range: name,
+                    target_selection_range: name,
+                };
+                state.go_to_definition(&location, window, cx);
+                assert_eq!(state.selected_text().to_string(), "other");
+                assert_eq!(folded(state), [true, true, false]);
+            });
+        });
+    }
+
+    /// The fold that opens makes the text taller than the last layout knows.
+    #[gpui::test]
+    fn test_search_scrolls_to_a_match_in_the_fold_it_opens(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        struct Panel(Entity<EditorState>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(crate::input::Editor::new(&self.0))
+            }
+        }
+        cx.update(crate::init);
+        let mut input = None;
+        let window = cx.open_window(size(px(300.), px(400.)), |window, cx| {
+            let text = format!("{{\n{}word\n{}}}\n", "a\n".repeat(150), "a\n".repeat(50));
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_value(text, window, cx);
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(0, 202)], cx);
+                state.display_map.set_folded(0, true);
+                state
+            });
+            input = Some(state.clone());
+            Panel(state)
+        });
+        let input = input.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let visible_lines = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            input.read_with(cx, |state, _| {
+                state
+                    .last_layout
+                    .as_ref()
+                    .unwrap()
+                    .visible_buffer_lines
+                    .clone()
+            })
+        };
+        assert!(!visible_lines(&mut cx).contains(&151));
+
+        input.update(&mut cx, |state, cx| {
+            state.open_search(false, cx);
+            state.set_search_query("word", true, cx);
+            state.next_search_match(cx);
+        });
+        assert!(visible_lines(&mut cx).contains(&151));
+    }
+
     /// Losing focus hides the hover popover but keeps the decorations.
     ///
     /// Both used to be dropped by one call, so clicking away threw away
@@ -15309,6 +15546,127 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_up_goes_through_every_row_of_a_wrapped_line_above_the_view(cx: &mut TestAppContext) {
+        struct Panel(Entity<crate::input::TextareaState>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(crate::input::Textarea::new(&self.0))
+            }
+        }
+        cx.update(crate::init);
+        let paragraph = "abcdef ".repeat(30);
+        let text = format!("{paragraph}\n{paragraph}");
+        let mut input = None;
+        let window = cx.open_window(size(px(120.), px(100.)), |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = crate::input::TextareaState::new(window, cx);
+                state.set_value(text, window, cx);
+                state
+            });
+            input = Some(state.clone());
+            Panel(state)
+        });
+        let input = input.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
+
+        // The row the caret is on, and how far into it.
+        let caret = |cx: &mut VisualTestContext| {
+            input.read_with(cx, |state, _| {
+                let point = state
+                    .display_map
+                    .offset_to_wrap_display_point_with_affinity(
+                        state.cursor(),
+                        state.cursor_line_end_affinity,
+                    );
+                (point.row, point.column)
+            })
+        };
+        let end = paragraph.len() * 2 + 1;
+        input.update(&mut cx, |state, cx| state.set_selected_range(end..end, cx));
+        cx.simulate_keystrokes("up");
+        cx.simulate_keystrokes("up");
+        let (mut row, column) = caret(&mut cx);
+        assert!(row > 10, "both lines wrap to more rows than the view shows");
+        while row > 0 {
+            cx.simulate_keystrokes("up");
+            let (next, next_column) = caret(&mut cx);
+            assert_eq!(next, row - 1, "Up from row {row}");
+            assert!(
+                next_column.abs_diff(column) <= 1,
+                "from column {column} to {next_column} on row {next}"
+            );
+            row = next;
+        }
+    }
+
+    /// Page Down to a wrapped line below the view keeps the column, as to a line
+    /// that does not wrap.
+    #[gpui::test]
+    fn test_page_down_to_a_wrapped_line_below_the_view_keeps_the_column(cx: &mut TestAppContext) {
+        struct Panel(Entity<EditorState>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(crate::input::Editor::new(&self.0))
+            }
+        }
+        cx.update(crate::init);
+        let text = format!("{}{}", "x\n".repeat(99), "abcdefghijklmnopq ".repeat(20));
+        let mut input = None;
+        let window = cx.open_window(size(px(400.), px(300.)), |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_soft_wrap(true, window, cx);
+                state.set_value(text, window, cx);
+                state
+            });
+            input = Some(state.clone());
+            Panel(state)
+        });
+        let input = input.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
+
+        let page = input.read_with(&cx, |state, _| {
+            let layout = state.last_layout.as_ref().unwrap();
+            assert!(layout.line(99).is_none(), "the line is below the view");
+            (state.input_bounds.size.height / layout.line_height) as usize
+        });
+        // A line of the same letters above, one page before the wrapped one.
+        let from = (99 - page) * 2;
+        input.update(&mut cx, |state, cx| {
+            state.set_selected_range(from..from, cx);
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "abcdefghijklmnop", window, cx)
+            });
+        });
+        for column in [5, 10, 15] {
+            input.update(&mut cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+            });
+            cx.run_until_parked();
+            input.update(&mut cx, |state, cx| {
+                state.set_selected_range(from + column..from + column, cx);
+            });
+            cx.run_until_parked();
+            input.read_with(&cx, |state, _| {
+                assert!(state.last_layout.as_ref().unwrap().line(99).is_none());
+            });
+            cx.simulate_keystrokes("pagedown");
+            input.read_with(&cx, |state, _| {
+                let caret = state.text.offset_to_point(state.cursor());
+                assert_eq!((caret.row, caret.column), (99, column));
+            });
+        }
+    }
+
+    #[gpui::test]
     fn test_multi_cursor_platform_word_selection_dispatch(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
@@ -15329,6 +15687,60 @@ mod tests {
         cx.simulate_keystrokes("ctrl-shift-left");
         cx.simulate_keystrokes("x");
         assert_cursors(&mut cx, &view.input, "one x|\none x|");
+    }
+
+    #[gpui::test]
+    fn test_down_and_up_from_the_end_of_a_wrapped_row_reach_the_end_of_the_next(
+        cx: &mut TestAppContext,
+    ) {
+        struct Panel(Entity<EditorState>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(crate::input::Editor::new(&self.0))
+            }
+        }
+        cx.update(crate::init);
+        let mut input = None;
+        let window = cx.open_window(size(px(300.), px(400.)), |window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_soft_wrap(true, window, cx);
+                state.set_value("x".repeat(600), window, cx);
+                state
+            });
+            input = Some(state.clone());
+            Panel(state)
+        });
+        let input = input.unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+        cx.run_until_parked();
+        let rows = input.read_with(&cx, |state, _| {
+            state.display_map.line(0).unwrap().wrapped_lines.clone()
+        });
+        assert!(rows.len() > 3);
+
+        for (from, key, to) in [(0, "down", 1), (1, "down", 2), (2, "up", 1)] {
+            input.update(&mut cx, |state, cx| {
+                let start = rows[from].start;
+                state.set_selected_range(start..start, cx);
+            });
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| state.end(&MoveEnd, window, cx));
+            });
+            assert_eq!(
+                input.read_with(&cx, |state, _| state.cursor()),
+                rows[from].end
+            );
+            cx.simulate_keystrokes(key);
+            input.read_with(&cx, |state, _| {
+                assert_eq!(
+                    (state.cursor(), state.cursor_line_end_affinity),
+                    (rows[to].end, true),
+                    "{key} from the end of row {from}"
+                );
+            });
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -20411,25 +20823,7 @@ impl InputBaseState<crate::input::EditorMode> {
     /// Returns whether any fold was opened.
     pub fn unfold_at(&mut self, position: impl Into<Position>, cx: &mut Context<Self>) -> bool {
         let offset = self.text.position_to_offset(&position.into());
-        let line = self.text.offset_to_point(offset).row;
-        // A fold hides start_line + 1 ..= end_line - 1, so a line is hidden
-        // exactly when some folded range strictly contains it.
-        let covering: Vec<usize> = self
-            .display_map
-            .folded_ranges()
-            .iter()
-            .filter(|fold| line > fold.start_line && line < fold.end_line)
-            .map(|fold| fold.start_line)
-            .collect();
-        if covering.is_empty() {
-            return false;
-        }
-
-        for start_line in covering {
-            self.display_map.set_folded(start_line, false);
-        }
-        cx.notify();
-        true
+        self.unfold_offset(offset, cx)
     }
 
     /// Horizontal offset from the content area's left edge to unscrolled source text.
