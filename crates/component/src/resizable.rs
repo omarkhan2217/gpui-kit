@@ -8,8 +8,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Axis, ElementId, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
-    Window, deferred, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, ParentElement as _, Pixels, Render, Style, Styled as _, Window,
+    deferred, div, fill, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_base::{
     Interpolate, ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, Transition,
@@ -84,6 +85,68 @@ impl Indicator {
     }
 }
 
+/// The line of a divider at rest. Every divider draws one on every frame, so it
+/// is no more than the quad it paints.
+struct Hairline {
+    axis: Axis,
+    color: Hsla,
+}
+
+impl Element for Hairline {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        // The line fills the handle's content box exactly, so it has nothing
+        // to give: shrinking it collapses the divider.
+        style.flex_shrink = 0.;
+        style.size = match self.axis {
+            Axis::Horizontal => size(px(1.).into(), relative(1.).into()),
+            Axis::Vertical => size(relative(1.).into(), px(1.).into()),
+        };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, self.color));
+    }
+}
+
 /// The hairline, and the indicator riding on it.
 pub(crate) fn render_resize_handle(
     handle: &ResizeHandleContext,
@@ -121,6 +184,15 @@ pub(crate) fn render_resize_handle_with(
     // the opacity has to stay a valid alpha.
     let opacity = opacity.clamp(0., 1.);
 
+    if length <= px(0.5) {
+        let color = if line {
+            cx.theme().border
+        } else {
+            gpui::transparent_black()
+        };
+        return Hairline { axis, color }.into_any_element();
+    }
+
     div()
         // The hairline fills the handle's content area exactly, so it has
         // nothing to give: shrinking it collapses the divider.
@@ -136,7 +208,7 @@ pub(crate) fn render_resize_handle_with(
             Axis::Horizontal => line.w(px(1.)).h_full().items_center(),
             _ => line.h(px(1.)).w_full().items_start().justify_center(),
         })
-        .when(length > px(0.5), |line| {
+        .map(|line| {
             let pill = div()
                 // `flex_none` keeps the one-pixel line from squashing it.
                 .flex_none()

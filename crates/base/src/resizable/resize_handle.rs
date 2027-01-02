@@ -1,13 +1,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Axis, Div, Edges, Element, ElementId, Entity, GlobalElementId, Hitbox,
-    HitboxBehavior, InteractiveElement, Interactivity, IntoElement, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled as _, Window, div, fill, prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, Bounds, Div, Edges, Element, ElementId, Entity, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement, Style, Styled as _,
+    Window, div, fill, prelude::FluentBuilder as _, px, relative, size,
 };
 
-use crate::{AxisExt as _, InteractiveElementExt, TestSupportExt as _, theme::ActiveTheme as _};
+use crate::{InteractiveElementExt, TestSupportExt as _, theme::ActiveTheme as _};
 
 /// How far the focus ring reaches past the hairline.
 const FOCUS_RING: Pixels = px(3.);
@@ -164,7 +165,7 @@ pub struct ResizeHandle<T: 'static, E: 'static + Render> {
     /// The band itself. Listeners a caller attaches through the interactive
     /// element traits land here, on the element the pointer actually hits;
     /// base places and sizes it when it is laid out.
-    base: Div,
+    base: Option<Div>,
 }
 
 impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
@@ -177,7 +178,7 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
             appearance: None,
             focus_visible: false,
             axis,
-            base: div(),
+            base: Some(div()),
         }
     }
 
@@ -220,13 +221,78 @@ impl<T: 'static, E: 'static + Render> ResizeHandle<T, E> {
 
 impl<T: 'static, E: 'static + Render> InteractiveElement for ResizeHandle<T, E> {
     fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
+        self.base
+            .as_mut()
+            .expect("the band is taken only when it is laid out")
+            .interactivity()
     }
 }
 
 impl<T: 'static, E: 'static + Render> StatefulInteractiveElement for ResizeHandle<T, E> {}
 
 impl<T: 'static, E: 'static + Render> InteractiveElementExt for ResizeHandle<T, E> {}
+
+/// The line of a divider at rest. Every divider draws one on every frame, so it
+/// is no more than the quad it paints.
+struct Hairline {
+    axis: Axis,
+    color: Hsla,
+}
+
+impl Element for Hairline {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        // The line fills the handle's content box exactly, so it has nothing
+        // to give: shrinking it collapses the divider.
+        style.flex_shrink = 0.;
+        style.size = match self.axis {
+            Axis::Horizontal => size(HANDLE_SIZE.into(), relative(1.).into()),
+            Axis::Vertical => size(relative(1.).into(), HANDLE_SIZE.into()),
+        };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, self.color));
+    }
+}
 
 /// One handle's [`ResizeHandleState`], shared between the element and the
 /// mouse listeners it registers.
@@ -285,14 +351,12 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
         let straddle_extent = HANDLE_SIZE + HANDLE_PADDING * 2.;
         // The caller's listeners are already on it; what base adds is where the
         // band goes and what it holds.
-        let base = std::mem::replace(&mut self.base, div());
+        let base = self.base.take().expect("a handle is laid out once");
         let drag = self.drag.take();
         let focus_visible = self.focus_visible;
 
         window.with_element_state(id.unwrap(), |state, window| {
             let state: SharedHandleState = state.unwrap_or_default();
-
-            let bg_color = handle_color(&cx.theme(), state.get().is_active() || focus_visible);
 
             let mut el = base
                 .id(self.id.clone())
@@ -376,15 +440,12 @@ impl<T: 'static, E: 'static + Render> Element for ResizeHandle<T, E> {
                             )
                         })
                         .unwrap_or_else(|| {
-                            div()
-                                // The line fills the handle's content box
-                                // exactly, so it has nothing to give: a
-                                // shrinkable child collapses with it.
-                                .flex_none()
-                                .bg(bg_color)
-                                .when(axis.is_horizontal(), |this| this.h_full().w(HANDLE_SIZE))
-                                .when(axis.is_vertical(), |this| this.w_full().h(HANDLE_SIZE))
-                                .into_any_element()
+                            let active = state.get().is_active() || focus_visible;
+                            Hairline {
+                                axis,
+                                color: handle_color(&cx.theme(), active),
+                            }
+                            .into_any_element()
                         }),
                 )
                 .into_any_element();

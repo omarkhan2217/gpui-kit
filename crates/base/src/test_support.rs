@@ -576,11 +576,33 @@ impl<E: Element<PrepaintState = Option<Hitbox>> + InteractiveElement> Element fo
                 });
                 (registration.clone(), registration)
             });
-        (
-            self.inner
-                .prepaint(id, inspector, bounds, layout, window, cx),
-            registration,
-        )
+        let prepaint = self
+            .inner
+            .prepaint(id, inspector, bounds, layout, window, cx);
+        // An element that measures itself knows its value only now, and its node
+        // can stand for a part of it, which is then where the pointer goes.
+        if let Some(role) = role {
+            let scale = window.scale_factor() as f64;
+            let rect = gpui::accesskit::Rect {
+                x0: bounds.left().as_f32() as f64 * scale,
+                y0: bounds.top().as_f32() as f64 * scale,
+                x1: bounds.right().as_f32() as f64 * scale,
+                y1: bounds.bottom().as_f32() as f64 * scale,
+            };
+            let mut node = gpui::accesskit::Node::new(role);
+            node.set_bounds(rect);
+            self.inner.write_a11y_info(&mut node);
+            let mut facts = registration.facts.borrow_mut();
+            facts.numeric_value = node.numeric_value();
+            if let Some(part) = node.bounds().filter(|part| *part != rect) {
+                let logical = |value: f64| px((value / scale) as f32);
+                facts.bounds = Bounds::from_corners(
+                    gpui::point(logical(part.x0), logical(part.y0)),
+                    gpui::point(logical(part.x1), logical(part.y1)),
+                );
+            }
+        }
+        (prepaint, registration)
     }
     fn paint(
         &mut self,
@@ -596,11 +618,12 @@ impl<E: Element<PrepaintState = Option<Hitbox>> + InteractiveElement> Element fo
             .inner
             .interactivity()
             .compute_style(id, paint.0.as_ref(), window, cx);
-        let clipped = bounds
-            .intersect(&window.content_mask().bounds)
-            .intersect(&Bounds::new(Default::default(), window.viewport_size()));
         {
             let mut facts = paint.1.facts.borrow_mut();
+            let clipped = facts
+                .bounds
+                .intersect(&window.content_mask().bounds)
+                .intersect(&Bounds::new(Default::default(), window.viewport_size()));
             facts.visible = style.visibility != Visibility::Hidden
                 && style.opacity.unwrap_or(1.) > 0.
                 && clipped.size.width > px(0.)

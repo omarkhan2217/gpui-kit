@@ -40,6 +40,9 @@ pub struct ResizableState {
     sizes: Vec<Pixels>,
     resizing_panel_ix: Option<usize>,
     bounds: Bounds<Pixels>,
+    /// The last panel that moved in this frame while assistive technology reads
+    /// the dividers.
+    moved_panel: Option<usize>,
 }
 
 impl Default for ResizableState {
@@ -50,6 +53,7 @@ impl Default for ResizableState {
             sizes: vec![],
             resizing_panel_ix: None,
             bounds: Bounds::default(),
+            moved_panel: None,
         }
     }
 }
@@ -558,40 +562,45 @@ impl ResizableState {
     /// Where the handle after the panel at `ix` is, measured from the start of
     /// the group, and the range the panels' limits let it move in.
     pub(crate) fn handle_position(&self, ix: usize) -> (Pixels, Range<Pixels>) {
-        let size = |ix: usize| self.shown_size(ix);
-        let current = (0..=ix).fold(px(0.), |position, ix| position + size(ix));
         let Some(next) = self.next_visible_panel(ix) else {
-            return (current, current..current);
+            let position = self
+                .panels
+                .iter()
+                .take(ix + 1)
+                .fold(px(0.), |sum, panel| sum + panel.shown_size(self.axis));
+            return (position, position..position);
         };
 
-        // What the panels on one side can give, as far as the first one on the
-        // other side can take it. The same rules as `transfer_size`.
-        let room = |receiver: usize, donors: &mut dyn Iterator<Item = usize>| {
-            donors
-                .enumerate()
-                .filter(|(index, ix)| {
-                    let panel = &self.panels[*ix];
-                    !panel.hidden && (!panel.fixed || *index == 0)
-                })
-                .fold(px(0.), |room, (_, ix)| {
-                    room + (size(ix) - self.panels[ix].size_range.start).max(px(0.))
-                })
-                .min((self.panels[receiver].size_range.end - size(receiver)).max(px(0.)))
-        };
-        let start = current - room(next, &mut (0..=ix).rev());
-        let end = current + room(ix, &mut (next..self.panels.len()));
-        (current, start..end)
-    }
-
-    /// The size the panel at `ix` had in the last layout. That is what a drag
-    /// and a key move it from; `sizes` can be past a limit that held it back.
-    fn shown_size(&self, ix: usize) -> Pixels {
-        let panel = &self.panels[ix];
-        if panel.hidden {
-            px(0.)
-        } else {
-            panel.bounds.size.along(self.axis)
+        // What the panels on either side can give, by the same rules as
+        // `transfer_size`. Asked for every handle of a group on a frame, so it
+        // goes over the panels once.
+        let mut position = px(0.);
+        let (mut before, mut after) = (px(0.), px(0.));
+        for (index, panel) in self.panels.iter().enumerate() {
+            if panel.hidden {
+                continue;
+            }
+            let size = panel.shown_size(self.axis);
+            let room = if panel.fixed && index != ix && index != next {
+                px(0.)
+            } else {
+                (size - panel.size_range.start).max(px(0.))
+            };
+            if index <= ix {
+                position += size;
+                before += room;
+            } else {
+                after += room;
+            }
         }
+        // As far as the first panel on the other side can take it.
+        let capacity = |ix: usize| {
+            let panel = &self.panels[ix];
+            (panel.size_range.end - panel.shown_size(self.axis)).max(px(0.))
+        };
+        let start = position - before.min(capacity(next));
+        let end = position + after.min(capacity(ix));
+        (position, start..end)
     }
 
     /// Whether the handle after the panel at `ix` has room to move in either
@@ -603,29 +612,67 @@ impl ResizableState {
         };
         // A panel that just joined has no layout to answer from until this frame
         // is drawn. Most can move, and the next frame knows.
-        if self.shown_size(ix).is_zero() || self.shown_size(next).is_zero() {
+        let shown_size = |ix: usize| self.panels[ix].shown_size(self.axis);
+        if shown_size(ix).is_zero() || shown_size(next).is_zero() {
             return true;
         }
-        let can_grow = |ix: usize| self.shown_size(ix) < self.panels[ix].size_range.end;
+        let can_grow = |ix: usize| shown_size(ix) < self.panels[ix].size_range.end;
         let can_shrink = |(index, ix): (usize, usize)| {
             let panel = &self.panels[ix];
             !panel.hidden
                 && (!panel.fixed || index == 0)
-                && self.shown_size(ix) > panel.size_range.start
+                && panel.shown_size(self.axis) > panel.size_range.start
         };
         (can_grow(ix) && (next..self.panels.len()).enumerate().any(can_shrink))
             || (can_grow(next) && (0..=ix).rev().enumerate().any(can_shrink))
     }
 
-    /// The focus of the handle after the panel at `ix`, once it has one.
-    pub(crate) fn handle_focus(&self, ix: usize) -> Option<FocusHandle> {
-        self.panels[ix].handle_focus.0.clone()
+    /// Whether assistive technology was told something else about a handle than
+    /// the last layout says: where it is, or that it is there at all. `moved` is
+    /// the last panel that moved.
+    fn splitters_are_behind(&self, moved: usize, window: &Window) -> bool {
+        // Sums of sizes off the whole pixel differ in their last digits. That is
+        // not worth a frame.
+        let differ = |a: Pixels, b: Pixels| (a - b).abs() > px(0.01);
+
+        let mut previous = None;
+        self.panels.iter().enumerate().any(|(ix, panel)| {
+            if panel.hidden {
+                return false;
+            }
+            let Some(handle) = previous.replace(ix) else {
+                return false;
+            };
+            // As when the panel is rendered: a handle that cannot move is left out
+            // unless it has the focus.
+            let present = self.can_move_handle(handle)
+                || self
+                    .handle_focus(handle)
+                    .is_some_and(|focus| focus.is_focused(window));
+            match &panel.told {
+                // It was told once its own panel was laid out, so only a later one
+                // can have changed it since.
+                Some((position, range)) if present && ix < moved => {
+                    let (now, limits) = self.handle_position(handle);
+                    differ(*position, now)
+                        || differ(range.start, limits.start)
+                        || differ(range.end, limits.end)
+                }
+                told => present != told.is_some(),
+            }
+        })
     }
 
-    pub(crate) fn create_handle_focus(&mut self, ix: usize, cx: &mut App) -> FocusHandle {
-        let focus = cx.focus_handle();
-        self.panels[ix].handle_focus.0 = Some(focus.clone());
-        focus
+    /// The focus of the handle after the panel at `ix`, once it has one.
+    pub(crate) fn handle_focus(&self, ix: usize) -> Option<&FocusHandle> {
+        self.panels.get(ix)?.handle_focus.0.as_ref()
+    }
+
+    /// Make the focus of the handle after the panel at `ix` a Tab stop or not.
+    fn set_handle_tab_stop(&mut self, ix: usize, tab_stop: bool, cx: &mut App) {
+        let focus = self.panels[ix].handle_focus.0.take();
+        let focus = focus.unwrap_or_else(|| cx.focus_handle());
+        self.panels[ix].handle_focus.0 = Some(focus.tab_stop(tab_stop));
     }
 
     fn transfer_size(
@@ -743,6 +790,9 @@ pub(crate) struct ResizablePanelState {
     hidden: bool,
     /// The focus of the handle after this panel, once it could move.
     handle_focus: HandleFocus,
+    /// Where assistive technology was told the handle before this panel is, and
+    /// the range it was told.
+    told: Option<(Pixels, Range<Pixels>)>,
 }
 
 /// A copy of a state starts without it: two dividers in a window cannot share
@@ -757,6 +807,16 @@ impl Clone for HandleFocus {
 }
 
 impl ResizablePanelState {
+    /// The size the panel had in the last layout. That is what a drag and a key
+    /// move it from; `sizes` can be past a limit that held it back.
+    fn shown_size(&self, axis: Axis) -> Pixels {
+        if self.hidden {
+            px(0.)
+        } else {
+            self.bounds.size.along(axis)
+        }
+    }
+
     /// The size the panel is laid out from: its preferred size, or the size a
     /// drag gave it while a sibling is hidden.
     fn layout_size(&self) -> Option<Pixels> {
@@ -775,9 +835,11 @@ mod tests {
     };
 
     use gpui::{
-        App, AppContext as _, Axis, Context, InputEvent as _, InteractiveElement as _, IntoElement,
-        Modifiers, MouseButton, ParentElement as _, Pixels, Render, Styled as _, TestAppContext,
-        VisualTestContext, Window, div, point, prelude::FluentBuilder as _, px, size,
+        App, AppContext as _, Axis, Bounds, Context, Element, ElementId, GlobalElementId,
+        InputEvent as _, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+        Modifiers, MouseButton, ParentElement as _, Pixels, Render, Style, Styled as _,
+        TestAppContext, VisualTestContext, Window, div, point, prelude::FluentBuilder as _, px,
+        size,
     };
 
     use super::{
@@ -1973,21 +2035,274 @@ mod tests {
         let (cx, _, _) = harness(cx);
         cx.simulate_accessibility_activation();
         redraw(cx);
-        let value = |cx: &mut VisualTestContext| {
-            cx.update(|window, _| {
-                crate::test_support::snapshots(window)
-                    .into_iter()
-                    .find(|node| node.role() == Some(gpui::Role::Splitter))
-                    .and_then(|node| node.numeric_value())
-            })
-        };
-        assert_eq!(value(cx), Some(150.));
+        let value = |cx: &mut VisualTestContext| splitters(cx).0[0].0;
+        assert_eq!(value(cx), 150.);
 
         cx.update(|window, cx| window.focus_next(cx));
         cx.simulate_keystrokes("right");
         // Only the frames the group asks for, so the value is not left behind.
         cx.run_until_parked();
-        assert_eq!(value(cx), Some(160.));
+        assert_eq!(value(cx), 160.);
+        // And the snapshot that UI tests read says the same.
+        let snapshot = splitter_snapshots(cx).remove(0);
+        assert_eq!(snapshot.numeric_value(), Some(160.));
+        // It is the line, not the panel after it, so a test can drag it.
+        assert_eq!(snapshot.bounds().left(), px(160.));
+        assert_eq!(snapshot.bounds().size.width, px(1.));
+    }
+
+    fn splitter_snapshots(cx: &mut VisualTestContext) -> Vec<crate::test_support::ElementSnapshot> {
+        cx.update(|window, _| {
+            crate::test_support::snapshots(window)
+                .into_iter()
+                .filter(|node| node.role() == Some(gpui::Role::Splitter))
+                .collect()
+        })
+    }
+
+    /// The line of a divider is on the screen when the panel after it has no
+    /// width left, so a test can still drag it.
+    #[gpui::test]
+    fn a_divider_before_a_collapsed_panel_is_visible(cx: &mut TestAppContext) {
+        let (cx, state) = ranges(
+            cx,
+            vec![
+                px(40.)..Pixels::MAX,
+                px(0.)..Pixels::MAX,
+                px(40.)..Pixels::MAX,
+            ],
+        );
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+
+        assert_eq!(state.read_with(cx, |state, _| state.sizes()[1]), px(0.));
+        let snapshots = splitter_snapshots(cx);
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.iter().all(|splitter| splitter.visible()));
+    }
+
+    /// A panel that joins has no size yet, so its divider is taken to move. Once
+    /// the layout says it cannot, its splitter goes without waiting for a redraw.
+    #[gpui::test]
+    fn a_splitter_that_turns_out_not_to_move_goes(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| FixedJoinHarness(false));
+        cx.simulate_accessibility_activation();
+        redraw(cx);
+        cx.run_until_parked();
+        assert_eq!(splitters(cx).0.len(), 1);
+
+        view.update(cx, |view, cx| {
+            view.0 = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // No panel has room to give or take on either side of the last divider.
+        assert_eq!(splitters(cx).0, []);
+    }
+
+    /// A group whose panels become too rigid to move once the last one joins.
+    struct FixedJoinHarness(bool);
+
+    impl Render for FixedJoinHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let rigid = || resizable_panel().size_range(px(200.)..px(200.));
+            div().w(px(600.)).h(px(100.)).child(if self.0 {
+                h_resizable("fixed-join").children((0..3).map(|_| rigid()))
+            } else {
+                h_resizable("fixed-join").children((0..2).map(|_| resizable_panel()))
+            })
+        }
+    }
+
+    /// What assistive technology was last told about the splitters: where each
+    /// one is and its range, in the order it meets them, and how many frames
+    /// were drawn.
+    fn splitters(cx: &mut VisualTestContext) -> (Vec<(f64, f64, f64)>, u64) {
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let root = &tree["nodes"][tree["root"].as_str().unwrap()];
+        let told = root["children"]
+            .as_array()
+            // A node without children has no such entry.
+            .into_iter()
+            .flatten()
+            .map(|id| &tree["nodes"][id.as_str().unwrap()]["aria"])
+            .filter(|aria| aria["role"] == "Splitter")
+            .map(|aria| {
+                let number = |key: &str| aria[key].as_f64().unwrap();
+                (
+                    number("numeric_value"),
+                    number("min_numeric_value"),
+                    number("max_numeric_value"),
+                )
+            })
+            .collect();
+        (told, tree["frame"]["frame_number"].as_u64().unwrap())
+    }
+
+    /// A drag with assistive technology connected tells it where the divider is
+    /// in the frame that moves it, and draws no second frame to do so.
+    #[gpui::test]
+    fn a_dragged_splitter_is_told_in_the_frame_that_moves_it(cx: &mut TestAppContext) {
+        let (cx, state) = ranges(
+            cx,
+            vec![
+                px(40.)..Pixels::MAX,
+                px(60.)..Pixels::MAX,
+                px(50.)..Pixels::MAX,
+            ],
+        );
+        cx.simulate_accessibility_activation();
+        redraw(cx);
+        cx.run_until_parked();
+        let positions = |cx: &mut VisualTestContext| {
+            let number = |value: Pixels| value.as_f32() as f64;
+            state.read_with(cx, |state, _| {
+                [0, 1]
+                    .map(|ix| state.handle_position(ix))
+                    .map(|(at, range)| (number(at), number(range.start), number(range.end)))
+                    .to_vec()
+            })
+        };
+        assert_eq!(splitters(cx).0, positions(cx));
+
+        let left = Some(MouseButton::Left);
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(point(px(100.), px(50.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(104.), px(50.)), left, none);
+        cx.run_until_parked();
+        for x in [110., 120., 130.] {
+            let (_, before) = splitters(cx);
+            cx.simulate_mouse_move(point(px(x), px(50.)), left, none);
+            cx.run_until_parked();
+            let (told, after) = splitters(cx);
+            assert_eq!(told, positions(cx));
+            assert_eq!(told[0].0, x as f64);
+            assert_eq!(after - before, 1, "one frame for one move");
+        }
+        // Past the minimum of the second panel, the third one gives room too.
+        // The first splitter's range is told before that one is laid out.
+        cx.simulate_mouse_move(point(px(170.), px(50.)), left, none);
+        cx.run_until_parked();
+        assert_eq!(splitters(cx).0, positions(cx));
+
+        // And nothing draws on once the panels are at rest.
+        cx.simulate_mouse_up(point(px(170.), px(50.)), MouseButton::Left, none);
+        cx.run_until_parked();
+        let (_, before) = splitters(cx);
+        redraw(cx);
+        cx.run_until_parked();
+        assert_eq!(splitters(cx).1 - before, 1);
+    }
+
+    /// Layout keeps what it measured for an element that is in the same place as
+    /// on the last frame. A splitter must not move the contents of its panel.
+    #[gpui::test]
+    fn connecting_assistive_technology_measures_no_contents_again(cx: &mut TestAppContext) {
+        struct Panels(Rc<Cell<usize>>);
+        impl Render for Panels {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_resizable("group")
+                    .children((0..3).map(|_| Measured(self.0.clone()).into_any_element()))
+            }
+        }
+
+        let measured = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Panels(measured.clone()));
+        cx.run_until_parked();
+        redraw(cx);
+        cx.run_until_parked();
+
+        let before = measured.get();
+        assert!(before > 0);
+        cx.simulate_accessibility_activation();
+        redraw(cx);
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_a11y_active()));
+        assert_eq!(measured.get(), before);
+    }
+
+    /// Counts how often layout asks for its size.
+    struct Measured(Rc<Cell<usize>>);
+
+    impl Element for Measured {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            _: &mut App,
+        ) -> (LayoutId, ()) {
+            let count = self.0.clone();
+            let layout = window.request_keyed_measured_layout(
+                Style::default(),
+                "contents",
+                move |_, _, _, _| {
+                    count.set(count.get() + 1);
+                    size(px(20.), px(20.))
+                },
+            );
+            (layout, ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+    }
+
+    /// The splitter is the focused node while its divider has the focus.
+    #[gpui::test]
+    fn a_focused_splitter_is_the_focus_of_assistive_technology(cx: &mut TestAppContext) {
+        let (cx, _, _) = harness(cx);
+        cx.simulate_accessibility_activation();
+        redraw(cx);
+        cx.update(|window, cx| window.focus_next(cx));
+        redraw(cx);
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let focused = &tree["nodes"][tree["gpui_focus"].as_str().unwrap()]["aria"];
+        assert_eq!(focused["role"], "Splitter");
+        assert_eq!(focused["orientation"], "Vertical");
+        assert_eq!(
+            focused["on_action"],
+            serde_json::json!(["Focus", "Decrement", "Increment", "SetValue"])
+        );
     }
 
     /// A group that grows gives the room a panel at its maximum leaves to the
@@ -2010,13 +2325,7 @@ mod tests {
 
         let boundary = cx.debug_bounds("limit-second").unwrap().left();
         assert_eq!(boundary, px(150.));
-        let value = cx.update(|window, _| {
-            crate::test_support::snapshots(window)
-                .into_iter()
-                .find(|node| node.role() == Some(gpui::Role::Splitter))
-                .and_then(|node| node.numeric_value())
-        });
-        assert_eq!(value, Some(150.));
+        assert_eq!(splitters(cx).0, [(150., 50., 150.)]);
         state.read_with(cx, |state, _| {
             assert_eq!(state.handle_position(0), (px(150.), px(50.)..px(150.)));
         });
